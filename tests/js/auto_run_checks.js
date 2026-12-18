@@ -67,6 +67,7 @@ function setup({ stored = { autoRun: true, autoChannels: [LISTED] }, url = watch
   const t = { clock, doc, ports: [], infos: [], messages: [], onMessage: [], changed: [],
               shown: [], errors: [], offers: [], showLoading: 0, settingsGate: null };
   t.reply = () => Promise.resolve({ ok: true, result: "ok" });
+  t.builds = 0; t.buildReply = null; t.connectThrows = false; t.origin = "chrome-extension://x/";
   let settingsResolve;
   const settings = new Promise((r) => { settingsResolve = r; });
   t.releaseSettings = () => settingsResolve();
@@ -99,8 +100,20 @@ function setup({ stored = { autoRun: true, autoChannels: [LISTED] }, url = watch
     Date: { now: () => clock.now },
     api: {
       runtime: {
-        connect: () => newPort(),
-        sendMessage: (msg) => { t.messages.push(msg); return t.reply(msg); },
+        id: "tldw-ext-id",
+        getURL: (p) => t.origin + p,
+        connect: () => {
+          if (t.connectThrows) throw new Error("Extension context invalidated.");
+          return newPort();
+        },
+        // The worker is this same build unless a test says otherwise.
+        sendMessage: (msg) => {
+          if (msg.type === "build:check") {
+            t.builds++;
+            return t.buildReply ? t.buildReply(t.builds) : Promise.resolve({ build: ctx.CH.BUILD });
+          }
+          t.messages.push(msg); return t.reply(msg);
+        },
         onMessage: { addListener: (fn) => t.onMessage.push(fn) },
       },
       storage: {
@@ -112,6 +125,7 @@ function setup({ stored = { autoRun: true, autoChannels: [LISTED] }, url = watch
     autoRun: false, autoChannels: [], autoHandled: new Set(), autoRunVid: null,
     autoTimer: null, currentRun: null, drains: new Map(), autoLogged: new Set(),
     pausedShown: false, lastCached: false, badgeVid: null, autoResults: new Set(),
+    liveToast: null, autoDead: false, buildSettled: false, staleWanted: false, staleShown: false,
     host: null, root: null, port: null,
     requestActive: false, currentVideoId: null, backgrounded: false, lastProgress: null,
     partialState: null, txLive: null, pendingOffer: null, lastPayload: null,
@@ -262,7 +276,7 @@ async function running(opts) {
     await t.advance(1000);
     t.ctx.location.href = watch(V2);           // no event yet
     await t.advance(250);
-    check("the URL's v changing during the poll ends that check", t.clock.timers.length, 0);
+    check("the URL's v changing during the poll ends that check", t.ctx.autoTimer, null);
     t.block = setBlock(t, { vid: V1 });
     await t.advance(5000);
     check("...nothing starts for the old video", t.ports.length, 0);
@@ -973,6 +987,8 @@ async function running(opts) {
     p.deliver(result());
     t.navigate(V2, { vid: V2, href: "/@other" });
     await t.advance(3000);
+    check("the last video's ready notice holds the next run", t.ports.length, 1);
+    await t.advance(21000);
     const p2 = t.ports[t.ports.length - 1];
     p2.deliver({ type: "probe", hit: false });
     await t.advance(0);
@@ -1056,6 +1072,272 @@ async function running(opts) {
     await flush();
     check("...nor does a rejecting one (no unhandled rejection)", unhandled.length, 0);
   }
+  // ===================================================== wait, then run ====
+  const infos = (t, what) => t.infos.filter((x) => x === "[TL;DW auto] " + what).length;
+  const AUTO_V1 = async (opts) => { const t = setup(opts); t.ctx.initAutoRun(); await t.advance(0); return t; };
+  for (const [label, why, block, clear] of [
+    ["the panel", "wait:panel-open", (t) => { t.ctx.host = "panel"; }, (t) => { t.ctx.host = null; }],
+    ["another request", "wait:request-active", (t) => { t.ctx.requestActive = true; }, (t) => { t.ctx.requestActive = false; }],
+  ]) {
+    const t = await AUTO_V1();
+    block(t);
+    await t.advance(60000);
+    check(`${label} in the way: no run`, t.ports.length, 0);
+    check(`...said once (${label})`, infos(t, why + " " + V1), 1);
+    check(`...one timer (${label})`, t.ctx.autoTimer !== null, true);
+    clear(t);
+    await t.advance(500);
+    check(`${label} gone: looked at every 2s, not constantly`, t.ports.length, 0);
+    await t.advance(1500);
+    check(`${label} gone: runs within 2s`, t.ports.length, 1);
+    t.ctx.requestActive = false; t.ctx.host = null;
+    await t.advance(30000);
+    check(`...and only once (${label})`, t.ports.length, 1);
+  }
+  for (const [label, stop] of [
+    ["navigating away", (t) => t.navigate(V2, { vid: V2, href: "/@other" })],
+    ["hiding the tab", (t) => t.setVisible(false)],
+    ["switching it off", (t) => { t.ctx.autoRun = false; }],
+    ["removing the channel", (t) => { t.ctx.autoChannels = [{ key: "@other", name: "O" }]; }],
+  ]) {
+    const t = await AUTO_V1();
+    t.ctx.host = "panel";
+    await t.advance(6000);
+    stop(t);
+    t.ctx.host = null;
+    await t.advance(30000);
+    check(`${label} ends the wait`, t.ports.length, 0);
+    check(`...no timer left (${label})`, t.ctx.autoTimer, null);
+    if (label === "switching it off") check("...and says so", infos(t, "skip:off " + V1), 1);
+    if (label === "hiding the tab") {
+      t.setVisible(true);
+      await t.advance(3000);
+      check("...showing it again starts a fresh check", t.ports.length, 1);
+    }
+  }
+  {
+    const t = await AUTO_V1();
+    t.ctx.host = "panel";
+    await t.advance(6000);
+    t.ctx.host = null;
+    t.invoke(V1);                                    // the user's own run
+    t.ctx.requestActive = false;
+    await t.advance(30000);
+    check("a click ends the wait: no automatic run on top", t.ports.length, 1);
+  }
+  for (const [kind, holds] of [["ready", true], ["offer", true], ["stale", true], ["error", false], ["notice", false]]) {
+    const t = await AUTO_V1();
+    await t.advance(2000);
+    t.ctx.toast("x", kind);
+    await t.advance(5000);
+    check(`a "${kind}" notice ${holds ? "holds" : "doesn't hold"} the run`, t.ports.length, holds ? 0 : 1);
+    await t.advance(18000);
+    check(`...which has run once it's gone ("${kind}")`, t.ports.length, 1);
+  }
+  {
+    // The element is the page's to fake; what we know is our own.
+    const t = await AUTO_V1();
+    const fake = D.el(t.doc, "div", { id: "tldw-toast" });
+    t.doc.body.appendChild(fake);
+    await t.advance(3000);
+    check("a page's fake notice can't hold runs", t.ports.length, 1);
+    const u = await AUTO_V1();
+    await u.advance(2000);
+    u.ctx.toast("x", "ready");
+    u.toast().remove();
+    await u.advance(5000);
+    check("...nor can removing ours let one through", u.ports.length, 0);
+  }
+  {
+    const t = await AUTO_V1();
+    await t.advance(2000);
+    t.ctx.toast("x", "ready");
+    t.ctx.toast("bad", "error");
+    await t.advance(4000);
+    check("a notice that replaces a held one releases the hold", t.ports.length, 1);
+    const u = setup(); u.ctx.toast("a", "ready"); await u.advance(19000); u.ctx.toast("b", "ready");
+    await u.advance(2000);
+    check("the old notice's timer doesn't forget the new one", !!u.ctx.liveToast, true);
+  }
+  {
+    const t = await AUTO_V1({ stored: { autoRun: true, autoChannels: [LISTED, { key: "@other", name: "O" }] } });
+    t.ctx.pendingOffer = { offer: {}, url: watch(V1), videoId: V1 };
+    t.ctx.toast("answer?", "offer");
+    t.navigate(V2, { vid: V2, href: "/@other" });
+    check("leaving a video takes its dead question with it", t.toastText(), null);
+    await t.advance(3000);
+    check("...so the next video runs", t.ports.length, 1);
+  }
+  {
+    // Left before anything was sent: nothing spent, so coming back tries again.
+    const t = await AUTO_V1();
+    await t.advance(3000);
+    t.navigate(V2, { vid: V2, href: "/@nope" });
+    check("a run dropped before it was sent is forgotten", t.ctx.autoHandled.has(V1), false);
+    t.navigate(V1, { vid: V1 });
+    await t.advance(3000);
+    check("...and runs when they come back", t.ports.length, 2);
+    check("...logged again", infos(t, "run " + V1), 2);
+    const { t: u } = await running();
+    u.navigate(V2, { vid: V2, href: "/@nope" });
+    u.navigate(V1, { vid: V1 });
+    await u.advance(30000);
+    check("one that was sent is not repeated", u.ports.length, 1);
+    const { t: w, p } = await running();
+    p.deliver({ type: "transcribing", videoId: V1, estimateS: 9 });
+    w.navigate(V2, { vid: V2, href: "/@nope" });
+    w.navigate(V1, { vid: V1 });
+    await w.advance(30000);
+    check("nor one whose transcription was stopped", w.ports.length, 1);
+  }
+
+  // ======================================= a tab from before a reload ====
+  {
+    const t = await AUTO_V1();
+    t.connectThrows = true;
+    await t.advance(3000);
+    check("a dead connection leaves nothing running", t.ctx.requestActive, false);
+    check("...no panel, no error for a run nobody asked for", t.errors.length + t.showLoading, 0);
+    t.connectThrows = false;
+    t.setVisible(false); t.setVisible(true);
+    t.navigate(V2, { vid: V2 });
+    await t.advance(30000);
+    check("...and no more automatic checks on this page", t.ports.length + (t.ctx.autoTimer ? 1 : 0), 0);
+    check("...said once", t.infos.filter((x) => /refresh this tab/.test(x)).length, 1);
+  }
+  {
+    const { t, p } = await running();
+    void p;
+    t.connectThrows = true;
+    t.ctx.startSummarize(watch(V1), V1, true, false);
+    check("a click in such a tab says what to do", t.errors[0],
+      "TL;DW was reloaded since you opened this tab. Refresh the page, then try again.");
+    check("...and resets the run", JSON.stringify([t.ctx.port, t.ctx.currentRun, t.ctx.autoRunVid,
+      t.ctx.requestActive, t.ctx.backgrounded, t.ctx.pingTimer, t.ctx.safetyTimer]),
+      JSON.stringify([null, null, null, false, false, null, null]));
+    t.ctx.startSummarize(watch(V1), V1, false, true);
+    check("...every time, transcribing too", t.errors.length, 2);
+  }
+
+  // ====================================== an out-of-date background worker ====
+  const STALE = /background worker is still running the old version/;
+  const never = () => new Promise(() => {});
+  {
+    const t = await AUTO_V1();
+    await t.advance(10000);
+    check("the same build: no notice", STALE.test(t.toastText() || ""), false);
+    check("...asked once", t.builds, 1);
+    check("...and the run isn't delayed", t.ports.length, 1);
+    t.navigate(V2, { vid: V2, href: "/@nope" });
+    await t.advance(10000);
+    check("...not asked again on navigating", t.builds, 1);
+  }
+  for (const [label, reply, asks] of [
+    ["another build", () => Promise.resolve({ build: "1.6.0+x" }), 1],
+    ["an empty answer", () => Promise.resolve(undefined), 2],
+    ["a null build", () => Promise.resolve({ build: null }), 2],
+    ["a rejection", () => Promise.reject(new Error("port closed")), 2],
+    ["silence", never, 2],
+  ]) {
+    const t = setup({ stored: { autoRun: false, autoChannels: [] } });
+    t.buildReply = reply;
+    t.ctx.initAutoRun();
+    await t.advance(4000);
+    check(`${label}: says the worker is out of date`, STALE.test(t.toastText() || ""), true);
+    check(`...after asking ${asks}x (${label})`, t.builds, asks);
+    check(`...logged (${label})`, t.infos.filter((x) => x.startsWith("[TL;DW] worker build")).length, 1);
+    await t.advance(60000);
+    t.setVisible(false); t.setVisible(true);
+    check(`...once per page (${label})`, t.toastText(), null);
+  }
+  {
+    const t = setup(); t.buildReply = (n) => (n === 1 ? never() : Promise.resolve({ build: t.ctx.CH.BUILD }));
+    t.ctx.initAutoRun();
+    await t.advance(8000);
+    check("silent at first, then right: no notice", STALE.test(t.toastText() || ""), false);
+    let late; const u = setup({ stored: { autoRun: false, autoChannels: [] } });
+    u.buildReply = () => new Promise((r) => { late = r; });
+    u.ctx.initAutoRun();
+    await u.advance(5000);
+    check("(the notice is up)", STALE.test(u.toastText() || ""), true);
+    late({ build: u.ctx.CH.BUILD }); await flush();
+    check("a late right answer takes it down", u.toastText(), null);
+  }
+  for (const [label, rig] of [
+    ["a throwing send", (t) => { t.buildReply = () => { throw new Error("context invalidated"); }; }],
+    ["no runtime id", (t) => { delete t.ctx.api.runtime.id; }],
+    ["the id going while we wait", (t) => { t.buildReply = () => { delete t.ctx.api.runtime.id; return never(); }; }],
+    ["the id going during the second ask", (t) => { t.buildReply = (n) => { if (n === 2) delete t.ctx.api.runtime.id; return never(); }; }],
+  ]) {
+    const t = setup(); rig(t); t.ctx.initAutoRun();
+    await t.advance(12000);
+    check(`${label} isn't an old worker`, STALE.test(t.toastText() || ""), false);
+    check(`...and doesn't hold runs for good (${label})`, t.ports.length, 1);
+  }
+  {
+    const t = setup({ visible: false }); t.buildReply = never; t.ctx.initAutoRun();
+    await t.advance(40000);
+    check("a hidden tab doesn't use up the notice", t.toastText(), null);
+    check("...but logs it", t.infos.filter((x) => x.startsWith("[TL;DW] worker build")).length, 1);
+    t.setVisible(true);
+    check("...and shows it when it's looked at", STALE.test(t.toastText() || ""), true);
+    await t.advance(19000);
+    check("the notice gets its full 20s before a run", t.ports.length, 0);
+    await t.advance(5000);
+    check("...then the run starts", t.ports.length, 1);
+  }
+  {
+    const t = setup(); t.buildReply = never; t.ctx.initAutoRun();
+    await t.advance(3900);
+    check("no run until the build check settles", t.ports.length, 0);
+    check("...and says why", infos(t, "wait:build-check " + V1), 1);
+    const u = setup({ stored: { autoRun: false, autoChannels: [] } }); u.buildReply = never; u.ctx.initAutoRun();
+    u.ctx.toast("summary", "ready");
+    await u.advance(10000);
+    check("it never covers a summary's notice", u.toastText(), "summary");
+    await u.advance(10000);
+    check("...it comes after", STALE.test(u.toastText() || ""), true);
+    for (const kind of ["ready", "offer"]) {
+      const c = setup({ stored: { autoRun: false, autoChannels: [] } }); c.buildReply = never; c.ctx.initAutoRun();
+      c.ctx.lastPayload = { video_id: V1 }; c.ctx.pendingOffer = { offer: {}, url: watch(V1), videoId: V1 };
+      c.ctx.toast("open me", kind);
+      await c.advance(5000);
+      const seen = [];
+      c.ctx.showResult = () => seen.push(STALE.test(c.toastText() || ""));
+      c.ctx.showTranscribeOffer = () => seen.push(STALE.test(c.toastText() || ""));
+      c.toast().dispatchEvent(D.event("click"));
+      check(`clicking a "${kind}" notice opens the panel before the out-of-date one shows`,
+        JSON.stringify([seen, STALE.test(c.toastText() || "")]), "[[false],true]");
+    }
+    // A right answer that comes late, while the notice is still waiting its turn.
+    for (const [label, opts, hold, settle] of [
+      ["in a hidden tab", { visible: false }, () => {}, (q) => q.setVisible(true)],
+      ["behind a summary's notice", {}, (q) => q.ctx.toast("summary", "ready"), () => {}],
+    ]) {
+      const q = setup({ stored: { autoRun: false, autoChannels: [] }, ...opts });
+      let late; q.buildReply = () => new Promise((r) => { late = r; });
+      q.ctx.initAutoRun(); hold(q);
+      await q.advance(5000);
+      late({ build: q.ctx.CH.BUILD }); await flush();
+      if (label !== "in a hidden tab") check("a late right answer leaves a summary's notice alone", q.toastText(), "summary");
+      settle(q);
+      await q.advance(21000);
+      check(`a late right answer ${label} cancels the notice`, q.toastText(), null);
+    }
+    {
+      const q = setup({ stored: { autoRun: false, autoChannels: [] } }); q.buildReply = never; q.ctx.initAutoRun();
+      q.ctx.toast("first", "ready");
+      await q.advance(5000);
+      q.ctx.toast("second", "ready");
+      check("one notice replacing another shows the new one", q.toastText(), "second");
+      await q.advance(20000);
+      check("...and the out-of-date one still gets its turn", STALE.test(q.toastText() || ""), true);
+    }
+    const f = setup({ stored: { autoRun: false, autoChannels: [] } }); f.origin = "moz-extension://x/"; f.buildReply = never;
+    f.ctx.initAutoRun(); await f.advance(4000);
+    check("Firefox is sent to its own page", /about:debugging/.test(f.toastText()) && !/chrome:/.test(f.toastText()), true);
+  }
+
   // ======================================================= read, or not ====
   const servedMsgs = (t) => t.messages.filter((m) => m.type === "usage:served");
   {

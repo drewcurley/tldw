@@ -110,6 +110,14 @@ the message gets through, it stays until the tab closes.)
 - It applies to YouTube tabs opened or reloaded after you turn it on. Remove
   channels on the options page. Why a run did or didn't happen is logged in the
   page's console as `[TL;DW auto] …`.
+- If the TL;DW panel is open, another summary is running, or a notice is up about a
+  finished summary, a transcription question or an out-of-date worker, the video waits
+  its turn and starts once that clears, as long as you stay on it.
+- **After updating,** reload the extension, then refresh your open YouTube tabs: a tab
+  left open through a reload can't summarize on its own until it's refreshed. If the
+  background worker is still running an older version, TL;DW says so once per page.
+  (In Firefox, also re-run the build below, or both halves stay equally old and there
+  is nothing to notice. Versions before 1.7.0 have no such check.)
 - **Firefox:** after pulling, re-run `./build-firefox.sh` (`dist-firefox/` isn't
   tracked). If your Firefox can't grant the permission, the section says it isn't
   supported.

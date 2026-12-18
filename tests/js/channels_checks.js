@@ -163,8 +163,14 @@ check("empty list", C.autoRunDecision({ ...base, channels: [] }), "skip:not-list
 check("no channel", C.autoRunDecision({ ...base, channel: null }), "skip:not-listed");
 check("already handled", C.autoRunDecision({ ...base, handled: true }), "skip:already-handled");
 check("a request is active", C.autoRunDecision({ ...base, requestActive: true }),
-  "skip:request-active");
-check("the panel is open", C.autoRunDecision({ ...base, panelOpen: true }), "skip:panel-open");
+  "wait:request-active");
+check("the panel is open", C.autoRunDecision({ ...base, panelOpen: true }), "wait:panel-open");
+check("a notice is up", C.autoRunDecision({ ...base, noticeUp: true }), "wait:notice");
+check("the build check is still out", C.autoRunDecision({ ...base, checkingBuild: true }), "wait:build-check");
+const blocked = { checkingBuild: true, requestActive: true, panelOpen: true, noticeUp: true };
+check("already handled beats every wait", C.autoRunDecision({ ...base, ...blocked, handled: true }), "skip:already-handled");
+check("having the summary beats every wait", C.autoRunDecision({ ...base, ...blocked, haveSummary: true }), "skip:have-summary");
+check("not listed beats every wait", C.autoRunDecision({ ...base, ...blocked, channels: [] }), "skip:not-listed");
 check("already have this summary", C.autoRunDecision({ ...base, haveSummary: true }),
   "skip:have-summary");
 check("no state at all", C.autoRunDecision(undefined), "skip:not-listed");

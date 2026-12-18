@@ -778,6 +778,14 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       () => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
     return true;
   }
+  if (msg.type === "build:check") {
+    // Which code this worker is running. Answered at once, so nothing waits; a
+    // worker from before 1.7.0 doesn't know the question and never answers, which
+    // the page takes as out of date.
+    const ch = channelsLib();
+    sendResponse({ build: (ch && ch.BUILD) || null });
+    return undefined;
+  }
   if (msg.type === "usage:served") {
     // The panel showed an automatic summary: it was read. Top frame of a tab only,
     // and the id from the message, checked -- not the tab's URL, which moves during

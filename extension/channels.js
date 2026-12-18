@@ -87,9 +87,13 @@
       return "skip:not-listed";
     }
     if (s.handled) return "skip:already-handled";
-    if (s.requestActive) return "skip:request-active";
-    if (s.panelOpen) return "skip:panel-open";
     if (s.haveSummary) return "skip:have-summary";
+    // Not now, but soon: the caller looks again. The permanent answers come first,
+    // so a video that will never run never waits.
+    if (s.checkingBuild) return "wait:build-check";
+    if (s.requestActive) return "wait:request-active";
+    if (s.panelOpen) return "wait:panel-open";
+    if (s.noticeUp) return "wait:notice";
     return "run";
   }
 
@@ -112,7 +116,15 @@
           title: "Summarize new videos from this channel in the background when you open them" };
   }
 
+  // Which build of the scripts this is: the release, then a hash of the shipped
+  // code. The page loads the copy on disk and the worker keeps the one it started
+  // with, so the two differ when the worker is running an older build. (Chrome's
+  // own version number can't tell: it reads the manifest, not the running code.)
+  // A test recomputes the hash and prints the line to paste here.
+  const BUILD = "1.7.0+7fa82386";
+
   globalThis.TLDW_CHANNELS = Object.freeze({
+    BUILD,
     ORIGIN, MAX_CHANNELS, MAX_NAME, HOUR_LIMIT, DAY_LIMIT, HOUR_MS, DAY_MS,
     channelKey, isValidKey, sanitizeChannels, sanitizeRunLog, autoRunDecision,
     budgetDecision, autoRowText,
