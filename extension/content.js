@@ -27,6 +27,12 @@
   const autoLogged = new Set(); // "video|decision", so each is logged once
   let pausedShown = false;      // the budget notice, once per page
   let lastCached = false;       // whether lastPayload came from a cache
+  let liveToast = null;         // { el, kind, dismiss } of our notice on screen -- ours to
+                                // trust; the element's id is the page's to fake
+  let autoDead = false;         // this page can't reach the extension any more
+  let buildSettled = false;     // the worker's build is known, or never will be
+  let staleWanted = false;      // the worker is out of date and nobody's been told
+  let staleShown = false;       // ...they have now: once per page
   let badgeVid = null;          // the video whose automatic summary the badge announces
   const autoResults = new Set(); // videos with an automatic summary not yet opened here
 
@@ -684,6 +690,23 @@
   // only sign is a notice when it's done, counted against the worker's budget.
   function startSummarize(url, videoId, refresh, transcribe, opts) {
     const auto = !!(opts && opts.auto === true);
+    // Before any state changes: in a tab from before an extension reload this
+    // throws, and a half-started run would leave requestActive set for good.
+    let fresh;
+    try { fresh = api.runtime.connect({ name: "tldw" }); } catch (_) {
+      clearTimers();
+      cancelAutoCheck();
+      port = null;
+      currentRun = null;
+      autoRunVid = null;
+      requestActive = false;
+      backgrounded = false;
+      if (!autoDead) console.info("[TL;DW auto] refresh this tab: the extension was reloaded");
+      autoDead = true;
+      if (!auto) showError("TL;DW was reloaded since you opened this tab. "
+        + "Refresh the page, then try again.");
+      return;
+    }
     // A new run abandons whatever the last one left connected (mount() no longer
     // does this, and it must not — see the comment there).
     clearTimers();
@@ -699,7 +722,7 @@
     backgrounded = false;
     if (auto) backgrounded = true;
     autoRunVid = auto ? videoId : null;
-    const myPort = port = api.runtime.connect({ name: "tldw" });
+    const myPort = port = fresh;
     const run = currentRun = { url, videoId, auto, sent: false, port: myPort };
     // The automatic wording, only while this is still an automatic run: clicking
     // the toolbar mid-run makes it the user's own.
@@ -895,6 +918,11 @@
     if (!run.sent) {
       try { run.port.disconnect(); } catch (_) {}
       logAuto(run.videoId, "dropped");
+      // Nothing was sent or counted, so coming back may start it again (and log it).
+      autoHandled.delete(run.videoId);
+      for (const k of Array.from(autoLogged)) {
+        if (k.startsWith(run.videoId + "|")) autoLogged.delete(k);
+      }
       return;
     }
     startDrain(run.port, run.url);
@@ -1039,6 +1067,7 @@
   // "error", or "notice" (just information: no click action). Mounted where the
   // panel and the pill go, so it shows in fullscreen too.
   function toast(message, kind) {
+    if (liveToast) liveToast.dismiss(true);
     const old = document.getElementById("tldw-toast");
     if (old && old.parentNode) old.parentNode.removeChild(old);
     const el = document.createElement("div");
@@ -1053,26 +1082,93 @@
       "box-shadow:0 6px 24px rgba(0,0,0,.45);line-height:1.4;" +
       "cursor:" + (opens || isError ? "pointer" : "default") + ";";
     el.textContent = message;
-    const dismiss = () => { if (el.parentNode) el.parentNode.removeChild(el); };
+    const dismiss = (replaced) => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+      if (!liveToast || liveToast.el !== el) return;
+      liveToast = null;
+      if (!replaced) showStaleNotice();     // it may have been waiting for this one
+    };
+    liveToast = { el, kind, dismiss };
     // It lives in the page's own DOM, so the page could click it: only a real
     // click opens anything.
     el.addEventListener("click", (e) => {
       if (!e.isTrusted) return;
-      if (kind === "offer") {
-        dismiss();
-        if (pendingOffer) {
+      if (kind === "offer" || kind === "ready") {
+        dismiss(true);
+        if (kind === "ready") {
+          if (lastPayload) showResult(lastPayload, lastCached);
+        } else if (pendingOffer) {
           const p = pendingOffer;
           showTranscribeOffer(p.offer, p.url, p.videoId);
         }
-      } else if (kind === "ready") {
-        dismiss();
-        if (lastPayload) showResult(lastPayload, lastCached);
+        showStaleNotice();     // after the panel, so it lands on top of it, not behind
       } else if (isError) {
         dismiss();
       }
     });
     (document.fullscreenElement || document.body).appendChild(el);
-    setTimeout(dismiss, isError ? 12000 : 20000);
+    setTimeout(() => dismiss(), isError ? 12000 : 20000);
+  }
+
+  // Is there a notice an automatic run would spoil? Clicking "ready" or "offer"
+  // opens something a new run replaces, and the out-of-date one must be seen.
+  function noticeHolds() {
+    return !!liveToast && ["ready", "offer", "stale"].includes(liveToast.kind);
+  }
+
+  // The background worker is running an older build than this page. Once per page,
+  // only where it can be seen, and never over a summary's own notice.
+  function showStaleNotice() {
+    if (!staleWanted || staleShown || document.visibilityState !== "visible") return;
+    if (noticeHolds()) return;
+    staleShown = true;
+    let firefox = false;
+    try { firefox = api.runtime.getURL("").startsWith("moz-extension:"); } catch (_) {}
+    toast("TL;DW was updated, but its background worker is still running the old "
+      + "version, so some features may not work. To fix it, open "
+      + (firefox ? "about:debugging" : "chrome://extensions")
+      + ", click reload on TL;DW, then refresh your YouTube tabs.", "stale");
+  }
+
+  const BUILD_WAIT_MS = 2000;
+
+  // Ask the worker which build it's running. Anything but a build string within 2s,
+  // twice, is no answer -- whether the promise came back empty, rejected or never
+  // settled, which browsers differ on -- and workers from before 1.7.0 never answer.
+  // Always settles, so it can't hold automatic runs for good.
+  function checkBuild() {
+    let told = false;
+    const stale = (build) => {
+      if (told || buildSettled) return;
+      told = true;
+      buildSettled = true;
+      if (!api.runtime || !api.runtime.id) return;    // this page is the old side
+      console.info("[TL;DW] worker build " + (build || "(no answer)") + ", page build " + CH.BUILD);
+      staleWanted = true;
+      showStaleNotice();
+    };
+    const ask = (left) => {
+      if (buildSettled) return;
+      let reply;
+      try {
+        if (!api.runtime.id) throw new Error("gone");
+        reply = api.runtime.sendMessage({ type: "build:check" });
+      } catch (_) { buildSettled = true; return; }    // reloaded under us: not stale
+      Promise.resolve(reply).then((r) => {
+        const build = r && typeof r.build === "string" ? r.build : null;
+        if (build === CH.BUILD) {
+          buildSettled = true;
+          staleWanted = false;                        // even if we'd already said so
+          if (liveToast && liveToast.kind === "stale") liveToast.dismiss();
+        } else if (build) stale(build);
+      }).catch(() => {});
+      setTimeout(() => {
+        if (buildSettled) return;
+        if (left > 0) ask(left - 1);
+        else stale(null);
+      }, BUILD_WAIT_MS);
+    };
+    ask(1);
   }
 
   // The worker refused an automatic run: the hourly or daily cap. Once per page.
@@ -2245,6 +2341,7 @@
   const AUTO_POLL_MS = 250;
   const AUTO_POLL_LIMIT_MS = 15000;
   const AUTO_DWELL_MS = 3000;
+  const AUTO_RETRY_MS = 2000;
 
   function urlVideoId() {
     try {
@@ -2290,7 +2387,7 @@
   // clearing the timer no longer stops it, and it needs a generation token.
   function scheduleAutoCheck() {
     cancelAutoCheck();
-    if (!CH || !autoRun || !autoChannels.length) return;
+    if (!CH || autoDead || !autoRun || !autoChannels.length) return;
     const v = urlVideoId();
     if (!VIDEO_ID.test(v)) return;
     const started = Date.now();
@@ -2315,12 +2412,17 @@
     };
     const decide = (channel) => {
       if (urlVideoId() !== v || document.visibilityState !== "visible") return;
+      // Re-read every time: a wait can outlast the owner switching this off.
+      if (!autoRun) { logAuto(v, "skip:off"); return; }
       const verdict = CH.autoRunDecision({
         channel, channels: autoChannels, handled: autoHandled.has(v),
-        requestActive, panelOpen: !!host,
+        checkingBuild: !buildSettled, requestActive, panelOpen: !!host,
+        noticeUp: noticeHolds(),
         haveSummary: !!(lastPayload && lastPayload.video_id === v),
       });
       logAuto(v, verdict);
+      // Something in the way that will clear: look again, through the same timer.
+      if (verdict.startsWith("wait:")) { later(() => decide(channel), AUTO_RETRY_MS); return; }
       if (verdict !== "run") return;
       autoHandled.add(v);
       startSummarize("https://www.youtube.com/watch?v=" + v, v, false, false,
@@ -2339,12 +2441,16 @@
       badgeVid = null;
       sendBadge("badge:clear");
     }
-    if (pendingOffer && pendingOffer.videoId !== v) pendingOffer = null;
+    if (pendingOffer && pendingOffer.videoId !== v) {
+      pendingOffer = null;
+      // Its notice has nothing left to open.
+      if (liveToast && liveToast.kind === "offer") liveToast.dismiss();
+    }
     scheduleAutoCheck();
   }
 
   function onVisibility() {
-    if (document.visibilityState === "visible") scheduleAutoCheck();
+    if (document.visibilityState === "visible") { showStaleNotice(); scheduleAutoCheck(); }
     else cancelAutoCheck();
   }
 
@@ -2368,6 +2474,7 @@
     window.addEventListener("pageshow", onPageShow);
     // A fresh page has no summary waiting: drop any badge a lost pagehide left.
     sendBadge("badge:clear");
+    checkBuild();
     document.addEventListener("yt-navigate-finish", onNavigated);
     document.addEventListener("visibilitychange", onVisibility);
     settingsReady.then(() => scheduleAutoCheck());

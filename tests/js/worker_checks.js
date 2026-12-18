@@ -141,6 +141,7 @@ function worker({ mode = "chrome", stored = {}, granted = false, registered = []
       return (fetchImpl || resultResponse)(url, init);
     },
   };
+  w.build = () => ctx.TLDW_CHANNELS && ctx.TLDW_CHANNELS.BUILD;
   vm.createContext(ctx);
   if (mode === "chrome") ctx.importScripts = (name) => {
     if (name !== "channels.js") throw new Error("unexpected import " + name);
@@ -451,6 +452,19 @@ const NOW = () => Date.now();
       await flush();
       check("a failed read report doesn't escape", threw, false);
     }
+  }
+
+  // -------------------------------------------------- which build is this ----
+  {
+    const w = worker();
+    const r = w.message({ type: "build:check" });
+    check("build:check answers at once", r.got, true);
+    check("...with this build", !!r.value.build && r.value.build === w.build(), true);
+    check("...and keeps no channel open", r.returned, undefined);
+    const f = worker().message({ type: "build:check" }, { id: "other-ext" });
+    check("another extension gets no answer", f.got, false);
+    const b = worker({ mode: "broken" }).message({ type: "build:check" });
+    check("without channels.js the build is null", JSON.stringify(b.value), '{"build":null}');
   }
 
   // ------------------------------------------------------------- budget ----

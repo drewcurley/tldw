@@ -95,10 +95,10 @@ def _node(script, *args):
 # Each node script stands for many checks; the floor makes deleting checks fail.
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 @pytest.mark.parametrize("script,args,floor", [
-    ("channels_checks.js", [CHANNELS_JS], 81),
-    ("worker_checks.js", [BACKGROUND_JS, CHANNELS_JS], 162),
+    ("channels_checks.js", [CHANNELS_JS], 86),
+    ("worker_checks.js", [BACKGROUND_JS, CHANNELS_JS], 167),
     ("options_checks.js", [OPTIONS_JS, CHANNELS_JS], 64),
-    ("auto_run_checks.js", [CONTENT_JS, CHANNELS_JS], 240),
+    ("auto_run_checks.js", [CONTENT_JS, CHANNELS_JS], 344),
 ])
 def test_automatic_summaries(script, args, floor):
     proc = _node(script, *args)
@@ -213,3 +213,27 @@ def test_both_manifests_share_the_title_the_badge_restores():
     assert chrome["action"]["default_title"] == firefox["action"]["default_title"]
     assert chrome["action"]["default_title"]
     assert chrome["version"] == firefox["version"]
+
+
+def _stamp_line(src: str) -> str:
+    """The one BUILD line in channels.js -- the whole line, so nothing can hide on it."""
+    lines = re.findall(r'^  const BUILD = "\d+\.\d+\.\d+\+[0-9a-f]{8}";$', src, re.M)
+    assert len(lines) == 1 and src.count("const BUILD") == 1, lines
+    return lines[0]
+
+
+def test_the_build_stamp_matches_the_shipped_scripts():
+    """The page and the background worker compare BUILD to notice a worker still
+    running old code. Forgetting to change it would make that check lie, so it
+    carries a hash of the scripts and this recomputes it."""
+    import hashlib
+    ext = ROOT / "extension"
+    channels = (ext / "channels.js").read_text()
+    line = _stamp_line(channels)
+    digest = hashlib.sha256()
+    for text in ((ext / "background.js").read_text(), (ext / "content.js").read_text(),
+                 channels.replace(line + "\n", "")):
+        digest.update(text.encode() + b"\0")
+    version = json.loads((ext / "manifest.json").read_text())["version"]
+    want = f'  const BUILD = "{version}+{digest.hexdigest()[:8]}";'
+    assert line == want, f"extension scripts changed: set this line in channels.js\n{want}"
